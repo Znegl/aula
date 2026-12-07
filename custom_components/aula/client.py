@@ -138,6 +138,149 @@ def presence_template_day(day):
         "isOnVacation": day.get("isOnVacation", False),
     }
 
+
+
+HEADING_TAGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4}
+BLOCK_TAGS = {"p", "div", "ul", "ol", "li", "tr", "table"}
+
+
+def _is_bold_title(tag):
+    """True for a short <strong>/<b> that opens its block and is followed by a line break or nothing.
+
+    Teachers' free text (Min Uddannelse) has no real headings, but marks a subject
+    as a bold line ("Dansk", "Historie"), so that is treated as a heading.
+    """
+    if tag.name not in ("strong", "b") or len(tag.get_text(strip=True)) > 60:
+        return False
+    previous = [s for s in tag.previous_siblings if getattr(s, "name", None) or str(s).strip()]
+    following = [s for s in tag.next_siblings if getattr(s, "name", None) or str(s).strip()]
+    return not previous and (not following or getattr(following[0], "name", None) == "br")
+
+
+def _html_tokens(node, bold_headings=False):
+    """Yield ("heading", level, text), ("text", str) and ("break",) tokens for an HTML node."""
+    for child in node.children:
+        name = getattr(child, "name", None)
+        if name is None:
+            if isinstance(child, (Comment, CData, Declaration, Doctype, ProcessingInstruction)):
+                continue
+            yield ("text", str(child))
+        elif name in HEADING_TAGS:
+            yield ("heading", HEADING_TAGS[name], " ".join(child.get_text(" ").split()))
+        elif name == "br":
+            yield ("break",)
+        elif name in ("script", "style"):
+            continue
+        elif bold_headings and _is_bold_title(child):
+            yield ("heading", 4, " ".join(child.get_text(" ").split()))
+        else:
+            if name in BLOCK_TAGS:
+                yield ("break",)
+            if name == "li":
+                yield ("text", "- ")
+            yield from _html_tokens(child, bold_headings)
+            if name in BLOCK_TAGS:
+                yield ("break",)
+
+
+def _clean_lines(buffer):
+    """Collapse whitespace per line and drop empty lines and runs of blank lines."""
+    lines = [" ".join(line.split()) for line in "".join(buffer).split("\n")]
+    return "\n".join(line for line in lines if line)
+
+
+def ugeplan_to_data(value):
+    """Return an ugeplan HTML string as structured data, or None when there is no plan.
+
+    Every ugeplan source (Min Uddannelse, Meebook, EasyIQ, Docendo) is stored as
+    HTML. This splits it at its headings into sections, so templates and
+    automations can pick e.g. today's plan without parsing HTML:
+
+        {"sections": [{"heading": "Mandag 3/11", "weekday": 0, "text": "..."}]}
+
+    Text before the first heading gets an empty heading. "weekday" (0 = Monday)
+    is only set when the heading starts with a Danish weekday name. Plans without
+    headings (Min Uddannelse free text) are split at short bold lines instead.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    soup = BeautifulSoup(value, "html.parser")
+    sections = []
+    current = {"heading": "", "level": 0, "buffer": []}
+
+    def close():
+        text = _clean_lines(current["buffer"])
+        if text or current["heading"]:
+            section = {"heading": current["heading"], "text": text}
+            first_word = current["heading"].lower().split(" ")[0].strip(".,:")
+            if first_word in DANISH_WEEKDAYS:
+                section["weekday"] = DANISH_WEEKDAYS.index(first_word)
+            sections.append(section)
+
+    # Real headings (Docendo, EasyIQ) win; bold lines only count in plans without any.
+    bold_headings = soup.find(list(HEADING_TAGS)) is None
+    for token in _html_tokens(soup, bold_headings):
+        if token[0] == "heading":
+            close()
+            current = {"heading": token[2], "level": token[1], "buffer": []}
+        elif token[0] == "break":
+            current["buffer"].append("\n")
+        else:
+            current["buffer"].append(token[1])
+    close()
+    if not sections:
+        return None
+    return {"sections": sections}
+
+
+def meebook_ugeplan_data(person, week):
+    """Return one Meebook pupil's plan in the ugeplan_json format, or None without days.
+
+    Meebook delivers the plan structured, one list of items per day, but it is stored
+    as HTML in ugeplan. Splitting that HTML loses which subject an item belongs to, so
+    this builds the sections from Meebook's own data instead. There is one section per
+    item, and a day without items gets one section with empty text:
+
+        {"sections": [{"heading": "mandag 7. dec.", "weekday": 0, "date": "2026-12-07",
+                       "subjects": ["Dansk"], "text": "..."}]}
+
+    "week" is an ISO week such as "2026-W50". "date" is derived from it and the
+    weekday in Meebook's day label. "subjects" is a list that is left out when the
+    item has no subject ("Ingen fag tilknyttet"). Literal "\\n" in the text becomes
+    a newline.
+    """
+    try:
+        year, week_number = week.split("-W")
+        year, week_number = int(year), int(week_number)
+    except (AttributeError, ValueError):
+        return None
+    days = person.get("weekPlan") if isinstance(person, dict) else None
+    sections = []
+    for day in days if isinstance(days, list) else []:
+        if not isinstance(day, dict):
+            continue
+        heading = str(day.get("date") or "").strip()
+        first_word = heading.lower().split(" ")[0].strip(".,:")
+        if first_word not in DANISH_WEEKDAYS:
+            continue
+        weekday = DANISH_WEEKDAYS.index(first_word)
+        base = {
+            "heading": heading,
+            "weekday": weekday,
+            "date": datetime.date.fromisocalendar(year, week_number, weekday + 1).isoformat(),
+        }
+        items = [item for item in day.get("tasks") or [] if isinstance(item, dict)]
+        if not items:
+            sections.append({**base, "text": ""})
+        for item in items:
+            text = item.get("title") if item.get("type") == "assignment" else item.get("content")
+            pill = (item.get("pill") or "").strip()
+            subjects = [] if pill in ("", "Ingen fag tilknyttet") else [name.strip() for name in pill.split(",") if name.strip()]
+            text = (text or "").replace("\r\n", "\n").replace("\\n", "\n").strip()
+            sections.append({**base, **({"subjects": subjects} if subjects else {}), "text": text})
+    return {"sections": sections} if sections else None
+
+
 def decode_mu_deeplink(url):
     """Return the MinUddannelse page URL embedded in an opgave "url" field.
 
@@ -546,6 +689,8 @@ class Client:
     ugepnext_attr = {}
     ugep_data_attr = {}
     ugepnext_data_attr = {}
+    ugep_meebook_attr = {}
+    ugepnext_meebook_attr = {}
     ugep_events = {}
     mu_opgaver_attr = {}
     mu_opgaver_next_attr = {}
@@ -2738,9 +2883,11 @@ class Client:
                             if thisnext == "this":
                                 self.ugep_attr[name] = ugep
                                 self.ugep_data_attr[name] = meebook_weekplan_data(person, week)
+                                self.ugep_meebook_attr[name] = meebook_ugeplan_data(person, week)
                             elif thisnext == "next":
                                 self.ugepnext_attr[name] = ugep
                                 self.ugepnext_data_attr[name] = meebook_weekplan_data(person, week)
+                                self.ugepnext_meebook_attr[name] = meebook_ugeplan_data(person, week)
 
             now = datetime.datetime.now() + datetime.timedelta(weeks=1)
             thisweek = datetime.datetime.now().strftime("%G-W%V")
