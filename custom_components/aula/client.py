@@ -65,6 +65,56 @@ DOCENDO_DEFAULT_LESSON_MINUTES = 45
 DANISH_WEEKDAYS = ("mandag", "tirsdag", "onsdag", "torsdag", "fredag", "lørdag", "søndag")
 
 
+MEEBOOK_NO_SUBJECT = "Ingen fag tilknyttet"
+
+
+def meebook_weekplan_data(person, week):
+    """Return one Meebook pupil's week plan as structured data.
+
+    week is an ISO week string like "2026-W50". The result is a list with one
+    entry per day: {"date": "2026-12-07", "weekday": "mandag", "tasks": [...]},
+    where each task has id, type, subjects (a list, empty when no subject is
+    attached), group, author, text, and url. Days Meebook sends as text only
+    ("mandag 7. dec.") are mapped to a real date using the weekday name.
+    """
+    try:
+        year, week_num = week.split("-W")
+        year, week_num = int(year), int(week_num)
+    except (AttributeError, ValueError):
+        return []
+    days = []
+    plan = person.get("weekPlan") if isinstance(person, dict) else None
+    for day in plan if isinstance(plan, list) else []:
+        if not isinstance(day, dict):
+            continue
+        label = str(day.get("date") or "")
+        weekday = label.split(" ")[0].lower()
+        if weekday not in DANISH_WEEKDAYS:
+            continue
+        date = datetime.date.fromisocalendar(year, week_num, DANISH_WEEKDAYS.index(weekday) + 1)
+        tasks = []
+        for task in day.get("tasks") or []:
+            if not isinstance(task, dict):
+                continue
+            kind = task.get("type")
+            text = task.get("title") if kind == "assignment" else task.get("content")
+            pill = (task.get("pill") or "").strip()
+            subjects = [] if pill in ("", MEEBOOK_NO_SUBJECT) else [x.strip() for x in pill.split(",") if x.strip()]
+            tasks.append(
+                {
+                    "id": task.get("id"),
+                    "type": kind,
+                    "subjects": subjects,
+                    "group": task.get("group"),
+                    "author": task.get("author"),
+                    "text": (text or "").replace("\r\n", "\n").replace("\\n", "\n").strip(),
+                    "url": task.get("editUrl"),
+                }
+            )
+        days.append({"date": date.isoformat(), "weekday": weekday, "tasks": tasks})
+    return days
+
+
 
 def _hhmm(value):
     """Convert 'HH:MM:SS' to 'HH:MM'; leave anything else untouched."""
@@ -494,6 +544,8 @@ class Client:
     presence = {}
     ugep_attr = {}
     ugepnext_attr = {}
+    ugep_data_attr = {}
+    ugepnext_data_attr = {}
     ugep_events = {}
     mu_opgaver_attr = {}
     mu_opgaver_next_attr = {}
@@ -2685,8 +2737,10 @@ class Client:
                                 name = person["name"]
                             if thisnext == "this":
                                 self.ugep_attr[name] = ugep
+                                self.ugep_data_attr[name] = meebook_weekplan_data(person, week)
                             elif thisnext == "next":
                                 self.ugepnext_attr[name] = ugep
+                                self.ugepnext_data_attr[name] = meebook_weekplan_data(person, week)
 
             now = datetime.datetime.now() + datetime.timedelta(weeks=1)
             thisweek = datetime.datetime.now().strftime("%G-W%V")
