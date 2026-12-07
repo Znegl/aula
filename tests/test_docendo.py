@@ -399,3 +399,49 @@ def test_update__child_without_name_uses_id(payload, name):
     assert "Ugeplan for 4A" in client.ugep_attr["42"]
 
 
+
+
+# A school can expose Docendo next to another ugeplan widget (e.g. Meebook, 0004)
+# and only use the other one: Docendo then has an empty plan for the class.
+
+EMPTY_PLAN_4A = {"data": {"weekPlans": [{"name": "4A", "note": "", "events": []}]}}
+
+
+def test_update__empty_plan_keeps_plan_from_other_source():
+    client = make_client([child(1, "Alma Hansen", "4A")], both_weeks(EMPTY_PLAN_4A))
+    client.widgets = {"0004": "Ugeplan forældre", DOCENDO_WIDGET: "Ugeplan"}
+    client.ugep_attr["Alma"] = "from meebook"
+    client.ugepnext_attr["Alma"] = "from meebook next"
+    client.update_docendo_weekplans("2026-W44", "2026-W45")
+    assert client.ugep_attr["Alma"] == "from meebook"
+    assert client.ugepnext_attr["Alma"] == "from meebook next"
+    assert "Alma" not in client.ugep_events
+
+
+def test_update__empty_plan_is_written_when_docendo_is_the_only_source():
+    client = make_client([child(1, "Alma Hansen", "4A")], both_weeks(EMPTY_PLAN_4A))
+    client.widgets = {DOCENDO_WIDGET: "Ugeplan"}
+    client.update_docendo_weekplans("2026-W44", "2026-W45")
+    assert client.ugep_attr["Alma"] == "<h2>Ugeplan for 4A</h2>"
+
+
+def test_update__plan_with_content_wins_over_other_source(payload):
+    client = make_client([child(1, "Alma Hansen", "4A")], both_weeks(payload))
+    client.widgets = {"0004": "Ugeplan forældre", DOCENDO_WIDGET: "Ugeplan"}
+    client.ugep_attr["Alma"] = "from meebook"
+    client.update_docendo_weekplans("2026-W44", "2026-W45")
+    assert "Ugeplan for 4A" in client.ugep_attr["Alma"]
+
+
+def test_update__empty_week_does_not_clear_other_source_after_docendo_had_content(payload):
+    client = make_client([child(1, "Alma Hansen", "4A")], both_weeks(payload))
+    client.widgets = {"0004": "Ugeplan forældre", DOCENDO_WIDGET: "Ugeplan"}
+    client.update_docendo_weekplans("2026-W44", "2026-W45")
+    client.ugep_attr["Alma"] = "from meebook"
+    client.ugepnext_attr["Alma"] = "from meebook next"
+    empty = {"data": {"weekPlans": []}}
+    client._docendo_cache.clear()
+    client._docendo_session.responses.update({"2026-W44": FakeResponse(body=empty), "2026-W45": FakeResponse(body=empty)})
+    client.update_docendo_weekplans("2026-W44", "2026-W45")
+    assert client.ugep_attr["Alma"] == "from meebook"
+    assert client.ugepnext_attr["Alma"] == "from meebook next"
