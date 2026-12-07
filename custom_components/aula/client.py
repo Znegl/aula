@@ -52,6 +52,10 @@ MU_UGEPLAN_WIDGETS = ("0029", "0023")
 # in order of preference.
 EASYIQ_WIDGETS = ("0001", "0128", "00142", "0142")
 
+# Every other widget that can supply an ugeplan. When the school exposes one of
+# these next to Docendo, an empty Docendo plan must not replace their plan.
+OTHER_UGEPLAN_WIDGETS = MU_UGEPLAN_WIDGETS + EASYIQ_WIDGETS + ("0004", "0062")
+
 # Widget that mints a token for the Docendo weekplan endpoint.
 DOCENDO_WIDGET = "0057"
 # Weekplans change rarely, so Docendo is not asked on every 5-minute update.
@@ -328,6 +332,11 @@ def docendo_plans_for_child(plans, class_name):
         if matched:
             return matched, True
     return plans, False
+
+
+def docendo_plans_have_content(plans):
+    """Return True if any of the weekplans has a note or at least one lesson with text."""
+    return any(docendo_lessons(plan) or sanitize_html(plan.get("note")) for plan in plans)
 
 
 def docendo_lessons(plan):
@@ -1478,6 +1487,11 @@ class Client:
         if weeks["this"] is None and weeks["next"] is None:
             return
 
+        # A school can expose Docendo next to another ugeplan widget (for example
+        # Meebook) while only using the other one. Docendo then returns an empty
+        # plan for the class, which must not replace what the other source wrote.
+        has_other_source = any(widget in self.widgets for widget in OTHER_UGEPLAN_WIDGETS)
+
         for child in self._children:
             first_name = child_first_name(child)
             class_name = (child.get("institutionProfile") or {}).get("metadata")
@@ -1487,10 +1501,14 @@ class Client:
                     continue
                 child_plans, matched = docendo_plans_for_child(plans, class_name)
                 if child_plans and (matched or len(self._children) == 1):
+                    if has_other_source and not docendo_plans_have_content(child_plans):
+                        continue
                     _ugep = format_docendo_weekplans(child_plans)
                     events.extend(docendo_calendar_events(child_plans))
                     self._docendo_children.add(first_name)
                 elif first_name in self._docendo_children:
+                    if has_other_source:
+                        continue
                     _ugep = ""
                 else:
                     _LOGGER.debug("No Docendo weekplan matches class %r for %s", class_name, first_name)
