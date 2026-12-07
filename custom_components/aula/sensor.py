@@ -252,6 +252,9 @@ class AulaSensor(Entity):
                 ]
             except:
                 attributes["ugeplan"] = "Not available"
+            first_name = self._child["name"].split()[0]
+            attributes["ugeplan_data"] = self._client.ugep_data_attr.get(first_name, [])
+            attributes["ugeplan_next_data"] = self._client.ugepnext_data_attr.get(first_name, [])
             try:
                 attributes["ugeplan_next"] = self._client.ugepnext_attr[
                     self._child["name"].split()[0]
